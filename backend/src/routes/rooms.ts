@@ -1,4 +1,5 @@
 import { Router } from "express";
+import * as Y from "yjs";
 import { z } from "zod";
 import { initialSnapshotForLanguage, isSupportedLanguage, type SupportedLanguage } from "../config/languages.js";
 import { query } from "../db/pool.js";
@@ -430,6 +431,182 @@ router.delete("/:slug/files/:fileId", async (req, res, next) => {
 
     getIO()?.to(`room:${req.params.slug}`).emit("files:changed", { slug: req.params.slug });
     return res.status(204).send();
+  } catch (error) {
+    return next(error);
+  }
+});
+
+// ── History API ────────────────────────────────────────────────────────────────
+// These two endpoints are the read side of the event-sourced update log written
+// by collaboration.ts.  They never touch the live in-memory Yjs doc, so they
+// are safe to call while other users are actively editing.
+
+/**
+ * GET /api/rooms/:slug/files/:fileId/history
+ *
+ * Returns the lightweight timeline — one entry per stored delta, with just the
+ * timestamp and author name.  The actual update bytes are NOT sent (bytea can
+ * be hundreds of KB per row; the timeline only needs metadata).
+ *
+ * Cheap: index-only scan on (file_id, created_at), no BYTEA transfer.
+ */
+router.get("/:slug/files/:fileId/history", requireAuth, async (req, res, next) => {
+  try {
+    // Verify the user is a member of this room (any role can view history).
+    const membership = await query<{ role: string }>(
+      `SELECT rm.role
+       FROM room_members rm
+       JOIN rooms r ON r.id = rm.room_id
+       WHERE r.slug = $1 AND rm.user_id = $2`,
+      [req.params.slug, req.user!.id]
+    );
+    if (!membership.rows[0]) {
+      return res.status(403).json({ error: "Not a member of this room" });
+    }
+
+    // Lightweight timeline — no update_data, just metadata.
+    // We also return the document's checkpoint_at so the frontend knows
+    // that anything before that timestamp is "baked in" to the checkpoint.
+    const [timelineResult, docResult] = await Promise.all([
+      query<{ id: string; client_id: string; created_at: string }>(
+        `SELECT id, client_id, created_at
+         FROM document_updates
+         WHERE file_id = $1
+         ORDER BY id ASC`,
+        [req.params.fileId]
+      ),
+      query<{ checkpoint_at: string | null; created_at: string }>(
+        `SELECT checkpoint_at, created_at
+         FROM documents
+         WHERE id = $1`,
+        [req.params.fileId]
+      )
+    ]);
+
+    if (!docResult.rows[0]) {
+      return res.status(404).json({ error: "File not found" });
+    }
+
+    return res.json({
+      // Timestamp of the yjs_state checkpoint (null = never compacted).
+      // Updates before this time are covered by the checkpoint.
+      checkpointAt: docResult.rows[0].checkpoint_at ?? null,
+      // File creation time — scrubbing before this returns empty content.
+      fileCreatedAt: docResult.rows[0].created_at,
+      // Ordered list of deltas available for replay.
+      updates: timelineResult.rows.map((row) => ({
+        id:        row.id,
+        clientId:  row.client_id,
+        timestamp: row.created_at
+      }))
+    });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+/**
+ * GET /api/rooms/:slug/files/:fileId/history/replay?upTo=<ISO-timestamp>
+ *
+ * Server reconstructs the Yjs document as it existed at `upTo` and returns
+ * the plain-text content.  Algorithm:
+ *   1. Load yjs_state (checkpoint) from documents — this is the starting point.
+ *   2. Fetch all document_updates for this file with created_at <= upTo.
+ *   3. Apply them in order (ORDER BY id) to an ephemeral in-memory Y.Doc.
+ *   4. Return doc.getText("monaco").toString().
+ *
+ * This approach is intentionally server-side:
+ *   • Client stays simple — no Yjs dependency in the history UI.
+ *   • Binary update payloads never leave the server.
+ *   • Tradeoff: every scrub position costs a round-trip + server CPU.
+ *     Mitigated by debouncing on the frontend (100ms).
+ *     Candidate for a Redis reply-cache if scrubbing feels slow at scale.
+ *
+ * Edge cases handled:
+ *   • upTo before any updates → returns checkpoint text (or empty string).
+ *   • upTo before the file existed → returns empty string.
+ *   • No checkpoint (file never compacted) → starts from empty Yjs doc.
+ */
+router.get("/:slug/files/:fileId/history/replay", requireAuth, async (req, res, next) => {
+  try {
+    // Auth: any room member can replay history.
+    const membership = await query<{ role: string }>(
+      `SELECT rm.role
+       FROM room_members rm
+       JOIN rooms r ON r.id = rm.room_id
+       WHERE r.slug = $1 AND rm.user_id = $2`,
+      [req.params.slug, req.user!.id]
+    );
+    if (!membership.rows[0]) {
+      return res.status(403).json({ error: "Not a member of this room" });
+    }
+
+    // Validate the upTo query param — must be a valid ISO timestamp.
+    const upToRaw = req.query.upTo;
+    if (typeof upToRaw !== "string" || !upToRaw) {
+      return res.status(400).json({ error: "upTo query param is required (ISO timestamp)" });
+    }
+    const upTo = new Date(upToRaw);
+    if (isNaN(upTo.getTime())) {
+      return res.status(400).json({ error: "upTo is not a valid ISO timestamp" });
+    }
+
+    // 1. Load the checkpoint from the documents table.
+    //    yjs_state is the full Yjs state vector at checkpoint_at.
+    const docResult = await query<{
+      yjs_state: Buffer | null;
+      checkpoint_at: string | null;
+      snapshot: string;
+      created_at: string;
+    }>(
+      `SELECT yjs_state, checkpoint_at, snapshot, created_at
+       FROM documents WHERE id = $1`,
+      [req.params.fileId]
+    );
+
+    if (!docResult.rows[0]) {
+      return res.status(404).json({ error: "File not found" });
+    }
+
+    const doc = docResult.rows[0];
+
+    // Edge case: upTo is before the file was even created.
+    if (upTo < new Date(doc.created_at)) {
+      return res.json({ content: "", upTo: upTo.toISOString() });
+    }
+
+    // 2. Build an ephemeral Y.Doc — never the live in-memory one.
+    //    This is crucial: replay is completely isolated from other users.
+    const replayDoc = new Y.Doc();
+
+    if (doc.yjs_state) {
+      // Start from the checkpoint state.
+      Y.applyUpdate(replayDoc, new Uint8Array(doc.yjs_state));
+    } else {
+      // No compaction ever ran — start from the original snapshot text.
+      replayDoc.getText("monaco").insert(0, doc.snapshot);
+    }
+
+    // 3. Apply all deltas that happened after the checkpoint and before upTo.
+    //    ORDER BY id ensures causal order even if clock skew exists.
+    const updatesResult = await query<{ update_data: Buffer }>(
+      `SELECT update_data
+       FROM document_updates
+       WHERE file_id = $1
+         AND created_at <= $2
+         AND ($3::timestamptz IS NULL OR created_at > $3)
+       ORDER BY id ASC`,
+      [req.params.fileId, upTo, doc.checkpoint_at]
+    );
+
+    for (const row of updatesResult.rows) {
+      Y.applyUpdate(replayDoc, new Uint8Array(row.update_data));
+    }
+
+    // 4. Return the plain-text content at that point in time.
+    const content = replayDoc.getText("monaco").toString();
+    return res.json({ content, upTo: upTo.toISOString() });
+
   } catch (error) {
     return next(error);
   }

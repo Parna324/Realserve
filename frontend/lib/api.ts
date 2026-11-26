@@ -135,3 +135,52 @@ export function executeCode(input: { language: string; source: string; fileName?
     body: JSON.stringify(input)
   });
 }
+
+// ── History / Time-Travel types ───────────────────────────────────────────────
+
+/** One entry in the timeline returned by GET /history */
+export type HistoryEntry = {
+  /** Monotonic DB id — used for sorting */
+  id: string;
+  /** Author display name (colour-coded in the timeline UI) */
+  clientId: string;
+  /** ISO timestamp of this delta */
+  timestamp: string;
+};
+
+/** Full response from GET /history */
+export type HistoryTimeline = {
+  /** When the current yjs_state checkpoint was taken (null = never compacted) */
+  checkpointAt: string | null;
+  /** When this file was first created — scrubbing before this = empty */
+  fileCreatedAt: string;
+  /** Ordered list of deltas available for replay */
+  updates: HistoryEntry[];
+};
+
+/** Response from GET /history/replay */
+export type HistoryReplay = {
+  /** Plain-text content of the file at the requested point in time */
+  content: string;
+  /** Echo of the upTo param actually used by the server */
+  upTo: string;
+};
+
+/**
+ * Fetches the lightweight history timeline for a file.
+ * Only metadata — no binary payloads.
+ */
+export function fetchHistory(slug: string, fileId: string) {
+  return request<HistoryTimeline>(`/api/rooms/${slug}/files/${fileId}/history`);
+}
+
+/**
+ * Asks the server to reconstruct the file as it existed at `upTo`.
+ * Returns plain text — the heavy lifting happens server-side.
+ */
+export function replayHistory(slug: string, fileId: string, upTo: string) {
+  const params = new URLSearchParams({ upTo });
+  return request<HistoryReplay>(
+    `/api/rooms/${slug}/files/${fileId}/history/replay?${params}`
+  );
+}

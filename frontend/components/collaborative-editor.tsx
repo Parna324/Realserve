@@ -1,11 +1,12 @@
 "use client";
 
 import Editor, { type OnMount } from "@monaco-editor/react";
-import { motion } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   ArrowLeft,
   Braces,
   CheckCircle2,
+  Clock,
   Code2,
   Copy,
   Eye,
@@ -36,6 +37,7 @@ import { SocketYjsProvider } from "@/lib/collab-provider";
 import { getLanguageLabel } from "@/lib/languages";
 import { Button } from "@/components/ui/button";
 import { FileTree } from "@/components/file-tree";
+import { HistoryPanel } from "@/components/history-panel";
 import { OutputPanel } from "@/components/output-panel";
 
 type CollaborativeEditorProps = { room: Room };
@@ -71,6 +73,7 @@ export function CollaborativeEditor({ room }: CollaborativeEditorProps) {
   const [minimapEnabled,    setMinimapEnabled]    = useState(false);
   const [wordWrapEnabled,   setWordWrapEnabled]   = useState(false);
   const [copied,            setCopied]            = useState(false);
+  const [isHistoryOpen,     setIsHistoryOpen]     = useState(false);
 
   // ── File system state ────────────────────────────────────────────────────
   const [files,          setFiles]          = useState<RoomFile[]>([]);
@@ -300,6 +303,16 @@ export function CollaborativeEditor({ room }: CollaborativeEditorProps) {
           <Button variant="secondary" size="sm" onClick={formatDocument} title="Format document">
             <Code2 className="h-4 w-4" />
             <span className="hidden sm:inline">Format</span>
+          </Button>
+          <Button
+            variant={isHistoryOpen ? "default" : "ghost"}
+            size="sm"
+            onClick={() => setIsHistoryOpen((v) => !v)}
+            title="Time-travel history"
+            className={isHistoryOpen ? "bg-[#F2994A]/20 text-[#F2994A] hover:bg-[#F2994A]/30" : ""}
+          >
+            <Clock className="h-4 w-4" />
+            <span className="hidden sm:inline">History</span>
           </Button>
 
           {/* Avatar stack */}
@@ -560,7 +573,7 @@ export function CollaborativeEditor({ room }: CollaborativeEditorProps) {
         )}
 
         {/* Editor + Output */}
-        <section className="flex min-h-0 min-w-0 flex-col bg-[#0B0D12]">
+        <section className="relative flex min-h-0 min-w-0 flex-col bg-[#0B0D12]">
           {/* Tab bar */}
           <div className="flex items-center justify-between border-b border-[#181C26] bg-[#12151D] px-3">
             <div className="flex min-w-0 items-center">
@@ -637,6 +650,22 @@ export function CollaborativeEditor({ room }: CollaborativeEditorProps) {
               <span>{charCount.toLocaleString()} chars</span>
             </div>
           </footer>
+
+          {/* ── History Panel overlay ─────────────────────────────────────────
+              Absolutely fills the editor section so the live Yjs provider
+              underneath keeps running — other users can still type.
+              AnimatePresence gives it a smooth fade in/out. */}
+          <AnimatePresence>
+            {isHistoryOpen && (
+              <HistoryPanel
+                key={activeFileId}
+                slug={room.slug}
+                fileId={activeFileId}
+                language={activeLanguage}
+                onClose={() => setIsHistoryOpen(false)}
+              />
+            )}
+          </AnimatePresence>
         </section>
       </div>
     </main>
